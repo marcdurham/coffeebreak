@@ -4,6 +4,10 @@ All notable changes to this project are logged here as they happen.
 Newest entries at the top. Format: `YYYY-MM-DD HH:MM` (local time) —
 short description.
 
+## 2026-10-06
+
+- 00:04 — `GET /api/health` is now a real readiness check: it checks the database migrations, loads a sample place, reads the Overpass cache, loads the z0 map tile through the tile proxy (verifying it's a PNG), and runs small live Overpass and Nominatim queries. Each check has an 8s timeout; returns 200 `{"status":"ok"}` only when all pass, otherwise 503 with per-check details.
+
 ## 2026-09-26
 
 - 22:44 — Fix map tiles 404ing in production: the nginx `.png` static-file regex location was catching `/api/tiles/*.png` ahead of the `/api/` proxy; made the proxy location `^~` so API paths always reach the backend.

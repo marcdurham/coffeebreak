@@ -68,12 +68,18 @@ async fn get_tile(
             "tile coordinates out of range".to_owned(),
         ));
     }
+    Ok(tile_response(load_tile(&state, z, x, y).await?))
+}
 
+/// One tile's PNG bytes: the fresh cached copy if there is one, otherwise
+/// fetched upstream (and cached), falling back to a stale cached copy when
+/// the tile server is unreachable. Also used by the health check.
+pub async fn load_tile(state: &AppState, z: u32, x: u32, y: u32) -> Result<Vec<u8>, ApiError> {
     let cached = state.tile_cache.get(z, x, y).await;
     if let Some(tile) = &cached {
         if tile.fresh {
             tracing::debug!(z, x, y, "tile cache hit");
-            return Ok(tile_response(tile.body.clone()));
+            return Ok(tile.body.clone());
         }
     }
     tracing::debug!(
@@ -91,13 +97,13 @@ async fn get_tile(
             if let Err(err) = state.tile_cache.insert(z, x, y, &body).await {
                 tracing::warn!(error = %err, z, x, y, "failed to cache tile on disk");
             }
-            Ok(tile_response(body))
+            Ok(body)
         }
         // An expired copy beats a hole in the map when OSM is unreachable.
         Err(err) => match cached {
             Some(tile) => {
                 tracing::warn!(error = %err, z, x, y, "tile refresh failed; serving stale copy");
-                Ok(tile_response(tile.body))
+                Ok(tile.body)
             }
             None => Err(err),
         },

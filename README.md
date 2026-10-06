@@ -85,7 +85,9 @@ register/login.
 - 🔒 `GET /api/admin/export`, `POST /api/admin/import` — admin only (403
   otherwise); see "Admin account" below
 - `GET  /api/geocode?q=`
-- `GET  /api/health`
+- `GET  /api/health` — readiness check (database, places, Overpass cache,
+  map tiles, live Overpass + Nominatim); 200 when all pass, 503 otherwise,
+  with per-check `ok`/`ms`/`detail` (see `backend/src/health.rs`)
 
 Accounts are username + password (Argon2-hashed) or linked to a Google
 identity, with 30-day session tokens either way; changing anything requires

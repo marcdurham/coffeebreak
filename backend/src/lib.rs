@@ -7,6 +7,7 @@ pub mod error;
 pub mod geocode;
 pub mod google_auth;
 pub mod handlers;
+pub mod health;
 pub mod maps_link;
 pub mod overpass;
 pub mod telemetry;

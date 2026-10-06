@@ -1,7 +1,6 @@
 use actix_web::web::{Data, Json, Path, Query, ServiceConfig};
 use actix_web::{delete, get, post, put, HttpResponse};
 use serde::Deserialize;
-use serde_json::json;
 use shared::{
     parse_latlng, BBox, NewPlace, NewReview, PlaceSource, PlacesQuery, PromotePoi, UpdatePlace,
 };
@@ -22,8 +21,8 @@ pub fn configure(cfg: &mut ServiceConfig) {
     crate::google_auth::configure(cfg);
     crate::admin::configure(cfg);
     crate::tiles::configure(cfg);
-    cfg.service(health)
-        .service(list_places)
+    crate::health::configure(cfg);
+    cfg.service(list_places)
         .service(create_place)
         .service(get_place)
         .service(update_place)
@@ -49,11 +48,6 @@ impl OriginQuery {
     fn origin(&self) -> Option<(f64, f64)> {
         self.lat.zip(self.lng)
     }
-}
-
-#[get("/api/health")]
-async fn health() -> HttpResponse {
-    HttpResponse::Ok().json(json!({ "status": "ok" }))
 }
 
 /// Rejects aspect scores outside 1-5. `clean` is required; `coffee` and

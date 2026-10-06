@@ -3369,3 +3369,52 @@ async fn tile_requests_validate_coordinates(pool: PgPool) {
         StatusCode::BAD_GATEWAY
     );
 }
+
+/// Health report checks keyed by name, from a `GET /api/health` body.
+fn health_checks(body: &serde_json::Value) -> std::collections::HashMap<String, bool> {
+    body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap().to_owned(),
+                c["ok"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn health_exercises_data_and_reports_unreachable_dependencies(pool: PgPool) {
+    db::ensure_seeded(&pool).await.unwrap();
+    // A cached, PNG-signed world tile satisfies the map check offline.
+    let tile_dir = test_tile_dir();
+    seed_tile_file(&tile_dir, 0, 0, 0, b"\x89PNG\r\n\x1a\nrest-of-tile");
+
+    let app = app_with_tile_dir(pool, tile_dir).await;
+    let req = TestRequest::get().uri("/api/health").to_request();
+    let res = call_service(&app, req).await;
+    // Overpass and Nominatim point at unroutable addresses in tests.
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = read_body_json(res).await;
+    assert_eq!(body["status"], "unhealthy");
+    let checks = health_checks(&body);
+    assert!(checks["database"]);
+    assert!(checks["places"]);
+    assert!(checks["overpass_cache"]);
+    assert!(checks["map_tiles"]);
+    assert!(!checks["overpass"]);
+    assert!(!checks["nominatim"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn health_rejects_a_cached_tile_that_is_not_a_png(pool: PgPool) {
+    let tile_dir = test_tile_dir();
+    seed_tile_file(&tile_dir, 0, 0, 0, b"<html>not a tile</html>");
+
+    let app = app_with_tile_dir(pool, tile_dir).await;
+    let req = TestRequest::get().uri("/api/health").to_request();
+    let body: serde_json::Value = read_body_json(call_service(&app, req).await).await;
+    assert!(!health_checks(&body)["map_tiles"]);
+}
