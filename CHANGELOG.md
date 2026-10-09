@@ -4,6 +4,10 @@ All notable changes to this project are logged here as they happen.
 Newest entries at the top. Format: `YYYY-MM-DD HH:MM` (local time) —
 short description.
 
+## 2026-10-09
+
+- 00:20 — `deploy.sh` now defaults to `marc@ovh.xf2.us`, uses a separate docker context per target host (the old shared `service-break-prod` context pointed at birch, so deploying to any other host silently went there), and checks that the remote Docker daemon is reachable before building. New `scripts/setup-server.sh` does the one-time sudo prep on a host (docker group, snap `docker` on the SSH PATH).
+
 ## 2026-10-06
 
 - 00:04 — `GET /api/health` is now a real readiness check: it checks the database migrations, loads a sample place, reads the Overpass cache, loads the z0 map tile through the tile proxy (verifying it's a PNG), and runs small live Overpass and Nominatim queries. Each check has an 8s timeout; returns 200 `{"status":"ok"}` only when all pass, otherwise 503 with per-check details.

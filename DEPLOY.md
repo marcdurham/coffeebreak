@@ -22,7 +22,13 @@ On the Ubuntu host:
    without sudo: `sudo usermod -aG docker $USER`, then log out/in.
 3. Make sure your SSH public key is authorized for that user
    (`~/.ssh/authorized_keys`).
-4. If `ufw` is enabled, allow the frontend port: `sudo ufw allow 8020/tcp`.
+4. If Docker came from the snap (as on `ovh.xf2.us`), or `docker info`
+   fails over a plain `ssh host docker info`, run
+   `./scripts/setup-server.sh user@host` from your machine. It prompts for
+   the remote sudo password, creates the `docker` group, adds the user to
+   it, and links `/snap/bin/docker` into `/usr/local/bin` so non-interactive
+   SSH can find it. `deploy.sh` checks this before every deploy.
+5. If `ufw` is enabled, allow the frontend port: `sudo ufw allow 8020/tcp`.
 
 ## One-time local setup
 
@@ -34,8 +40,14 @@ On the Ubuntu host:
 ## Deploying
 
 ```
-./deploy.sh youruser@yourserver.example.com
+./deploy.sh                    # defaults to marc@ovh.xf2.us
+./deploy.sh user@otherhost     # or any other host
 ```
+
+Each target gets its own docker context, named `coffeebreaks-<user>-<host>`
+with `@`/`.` turned into `-` (e.g. `coffeebreaks-marc-ovh-xf2-us`); the
+`--context` examples below use the default host's. The script refuses to
+run if that context already exists but points at a different host.
 
 Same command for the first deploy and every subsequent one. Only changed
 layers rebuild; the `db-data` volume (Postgres data) persists across deploys.
@@ -52,7 +64,7 @@ zero users, nobody can issue one yet, so seed a one-off bootstrap
 invitation directly:
 
 ```
-docker --context service-break-prod compose \
+docker --context coffeebreaks-marc-ovh-xf2-us compose \
   -f docker-compose.yml -f docker-compose.prod.yml --profile app \
   exec db psql -U service_break -d service_break \
   -c "INSERT INTO invitations (code) VALUES ('choose-a-one-time-code');"
@@ -155,7 +167,7 @@ password **`I brake for coffee`**. It's public knowledge (it's in this
 file), so change it right after deploying:
 
 ```
-COMPOSE="docker --context service-break-prod compose \
+COMPOSE="docker --context coffeebreaks-marc-ovh-xf2-us compose \
   -f docker-compose.yml -f docker-compose.prod.yml --profile app" \
   ./scripts/change-password.sh admin
 ```
@@ -234,6 +246,6 @@ commit.
 ## Logs / troubleshooting
 
 ```
-docker --context service-break-prod compose \
+docker --context coffeebreaks-marc-ovh-xf2-us compose \
   -f docker-compose.yml -f docker-compose.prod.yml --profile app logs -f
 ```
