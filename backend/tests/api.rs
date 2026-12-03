@@ -54,7 +54,7 @@ async fn app_with_tile_dir(
         // Unroutable address: tests must not depend on the live geocoder.
         nominatim_url: "http://127.0.0.1:1".to_owned(),
         // Unroutable address: tests must not depend on the live Overpass API.
-        overpass_url: "http://127.0.0.1:1".to_owned(),
+        overpass_urls: vec!["http://127.0.0.1:1".to_owned()],
         // Unroutable address: tests must not depend on the live tile server.
         tile_url: "http://127.0.0.1:1".to_owned(),
         tile_cache: backend::tile_cache::TileCache::open(tile_dir, 64 * 1024 * 1024).unwrap(),
@@ -78,7 +78,7 @@ async fn app_with_google(
         pool,
         http: http_client(),
         nominatim_url: "http://127.0.0.1:1".to_owned(),
-        overpass_url: "http://127.0.0.1:1".to_owned(),
+        overpass_urls: vec!["http://127.0.0.1:1".to_owned()],
         tile_url: "http://127.0.0.1:1".to_owned(),
         tile_cache: backend::tile_cache::TileCache::open(test_tile_dir(), 64 * 1024 * 1024)
             .unwrap(),

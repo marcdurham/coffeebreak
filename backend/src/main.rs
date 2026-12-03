@@ -3,7 +3,7 @@ use actix_web::web::Data;
 use actix_web::{App, HttpServer};
 use backend::{
     admin, db, handlers, http_client, telemetry, AppState, DEFAULT_NOMINATIM_URL,
-    DEFAULT_OVERPASS_URL, DEFAULT_TILE_URL,
+    DEFAULT_OVERPASS_URLS, DEFAULT_TILE_URL,
 };
 use sqlx::postgres::PgPoolOptions;
 use tracing_actix_web::TracingLogger;
@@ -39,8 +39,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8020".to_owned());
     let nominatim_url =
         std::env::var("NOMINATIM_URL").unwrap_or_else(|_| DEFAULT_NOMINATIM_URL.to_owned());
-    let overpass_url =
-        std::env::var("OVERPASS_URL").unwrap_or_else(|_| DEFAULT_OVERPASS_URL.to_owned());
+    // `OVERPASS_URL` may list several endpoints, comma-separated, tried in order.
+    let overpass_urls = std::env::var("OVERPASS_URL")
+        .ok()
+        .map(|v| backend::overpass::parse_endpoint_list(&v))
+        .filter(|urls| !urls.is_empty())
+        .unwrap_or_else(|| {
+            DEFAULT_OVERPASS_URLS
+                .iter()
+                .map(|&u| u.to_owned())
+                .collect()
+        });
     let tile_url = std::env::var("TILE_URL").unwrap_or_else(|_| DEFAULT_TILE_URL.to_owned());
     let tile_cache_dir =
         std::env::var("TILE_CACHE_DIR").unwrap_or_else(|_| "./tile-cache".to_owned());
@@ -72,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pool,
         http: http_client(),
         nominatim_url,
-        overpass_url,
+        overpass_urls,
         tile_url,
         tile_cache,
         google,

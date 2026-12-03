@@ -4,6 +4,10 @@ All notable changes to this project are logged here as they happen.
 Newest entries at the top. Format: `YYYY-MM-DD HH:MM` (local time) —
 short description.
 
+## 2026-12-03
+
+- 08:52 — Overpass now has fallbacks: `OVERPASS_URL` accepts a comma-separated list, tried in order with a 20s per-endpoint timeout (default: overpass.kumi.systems, then overpass-api.de, then overpass.private.coffee). `/api/health`'s `overpass` check probes every endpoint and passes if any answers, listing each one's result. Overpass's HTML error pages (served with a 200) now surface their real message instead of a JSON parse error.
+
 ## 2026-10-09
 
 - 00:20 — `deploy.sh` now defaults to `marc@ovh.xf2.us`, uses a separate docker context per target host (the old shared `service-break-prod` context pointed at birch, so deploying to any other host silently went there), and checks that the remote Docker daemon is reachable before building. New `scripts/setup-server.sh` does the one-time sudo prep on a host (docker group, snap `docker` on the SSH PATH).

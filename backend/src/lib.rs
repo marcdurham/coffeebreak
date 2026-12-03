@@ -21,7 +21,9 @@ pub struct AppState {
     pub pool: PgPool,
     pub http: reqwest::Client,
     pub nominatim_url: String,
-    pub overpass_url: String,
+    /// Overpass API endpoints, tried in order until one answers (see
+    /// `overpass::fetch_bbox`).
+    pub overpass_urls: Vec<String>,
     pub tile_url: String,
     pub tile_cache: tile_cache::TileCache,
     /// `None` disables "Sign in with Google" (`GOOGLE_CLIENT_ID` etc. not set).
@@ -29,7 +31,13 @@ pub struct AppState {
 }
 
 pub const DEFAULT_NOMINATIM_URL: &str = "https://nominatim.openstreetmap.org";
-pub const DEFAULT_OVERPASS_URL: &str = "https://overpass-api.de/api/interpreter";
+/// Public Overpass instances, primary first. kumi.systems is the primary:
+/// overpass-api.de (the main instance) has had multi-hour outages.
+pub const DEFAULT_OVERPASS_URLS: &[&str] = &[
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+];
 pub const DEFAULT_TILE_URL: &str = "https://tile.openstreetmap.org";
 
 /// HTTP client with the User-Agent required by the Nominatim usage policy.

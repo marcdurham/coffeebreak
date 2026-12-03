@@ -5,6 +5,7 @@
 //! is unit-testable without a live network call.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde::Deserialize;
 use shared::{BBox, PlaceType};
@@ -110,13 +111,27 @@ fn build_address(tags: &HashMap<String, String>) -> String {
     parts.join(", ")
 }
 
+/// Extracts the message from Overpass's HTML error page, which it serves
+/// with a `200` status when the instance itself is broken, e.g.
+/// `<strong ...>Error</strong>: runtime error: ...</p>`.
+fn overpass_error_message(body: &str) -> Option<String> {
+    let start = body.find("Error</strong>:")? + "Error</strong>:".len();
+    let rest = &body[start..];
+    let msg = rest[..rest.find("</p>").unwrap_or(rest.len())].trim();
+    (!msg.is_empty()).then(|| msg.to_owned())
+}
+
 /// Parses an Overpass `[out:json]` response body into cache-ready POIs.
 /// Pure and network-free, so it's directly unit-testable. Elements with no
 /// resolvable coordinates, no `name` tag, or tags outside the target
 /// categories are skipped.
 pub fn parse_overpass_response(body: &str) -> Result<Vec<RawPoi>, ApiError> {
-    let raw: OverpassResponseRaw = serde_json::from_str(body)
-        .map_err(|e| ApiError::BadRequest(format!("unexpected Overpass response: {e}")))?;
+    let raw: OverpassResponseRaw = serde_json::from_str(body).map_err(|e| {
+        ApiError::BadRequest(match overpass_error_message(body) {
+            Some(msg) => format!("Overpass error: {msg}"),
+            None => format!("unexpected Overpass response: {e}"),
+        })
+    })?;
     let mut pois = Vec::new();
     for el in raw.elements {
         let Some(tags) = el.tags else { continue };
@@ -144,15 +159,34 @@ pub fn parse_overpass_response(body: &str) -> Result<Vec<RawPoi>, ApiError> {
     Ok(pois)
 }
 
-/// Fetches every POI Overpass reports within `bbox`.
-pub async fn fetch_bbox(
+/// How long one Overpass endpoint gets to answer before [`fetch_bbox`]
+/// moves on to the next. Generous because a dense-city viewport is a real
+/// query, but bounded so one hung instance can't stall the request forever.
+pub const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Splits a comma-separated `OVERPASS_URL` value into endpoint URLs,
+/// trimming whitespace and dropping empty entries.
+pub fn parse_endpoint_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Fetches every POI one Overpass endpoint reports within `bbox`, giving up
+/// after `timeout`.
+pub async fn fetch_bbox_from(
     http: &reqwest::Client,
-    base_url: &str,
+    url: &str,
     bbox: &BBox,
+    timeout: Duration,
 ) -> Result<Vec<RawPoi>, ApiError> {
     let query = build_query(bbox);
     let body = http
-        .post(base_url)
+        .post(url)
+        .timeout(timeout)
         .form(&[("data", query)])
         .send()
         .await?
@@ -162,6 +196,27 @@ pub async fn fetch_bbox(
     parse_overpass_response(&body)
 }
 
+/// Fetches every POI Overpass reports within `bbox`, trying each endpoint
+/// in `urls` in order (each under [`ENDPOINT_TIMEOUT`]) and returning the
+/// first success. Fails with the last endpoint's error only when all fail.
+pub async fn fetch_bbox(
+    http: &reqwest::Client,
+    urls: &[String],
+    bbox: &BBox,
+) -> Result<Vec<RawPoi>, ApiError> {
+    let mut last_err = ApiError::BadRequest("no Overpass endpoints configured".to_owned());
+    for url in urls {
+        match fetch_bbox_from(http, url, bbox, ENDPOINT_TIMEOUT).await {
+            Ok(pois) => return Ok(pois),
+            Err(e) => {
+                tracing::warn!(%url, error = %e, "Overpass endpoint failed; trying next");
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Ensures every geohash tile covering `bbox` has been fetched within the
 /// last 7 days, fetching and caching the whole bbox in one Overpass call if
 /// any covered tile is missing or stale. A no-op (no network call) when
@@ -169,7 +224,7 @@ pub async fn fetch_bbox(
 pub async fn ensure_bbox_cached(
     pool: &PgPool,
     http: &reqwest::Client,
-    overpass_url: &str,
+    overpass_urls: &[String],
     bbox: &BBox,
 ) -> Result<(), ApiError> {
     let tiles = shared::tiles::tiles_covering_bbox(bbox, shared::tiles::OVERPASS_TILE_PRECISION);
@@ -178,7 +233,7 @@ pub async fn ensure_bbox_cached(
         return Ok(());
     }
 
-    let pois = fetch_bbox(http, overpass_url, bbox).await?;
+    let pois = fetch_bbox(http, overpass_urls, bbox).await?;
 
     let mut tx = pool.begin().await?;
     for poi in &pois {
@@ -280,5 +335,73 @@ mod tests {
     #[test]
     fn parse_overpass_response_rejects_invalid_json() {
         assert!(parse_overpass_response("not json").is_err());
+    }
+
+    #[test]
+    fn parse_overpass_response_surfaces_html_error_page_message() {
+        let body = r#"<html><body><p>The data included ...</p>
+<p><strong style="color:#FF0000">Error</strong>: runtime error: open64: 2 No such file or directory /opt/osm/db//osm3s_osm_base Unix_Socket::7 </p>
+</body></html>"#;
+        let err = parse_overpass_response(body).unwrap_err().to_string();
+        assert!(
+            err.contains("Overpass error: runtime error: open64"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_endpoint_list_trims_and_drops_empties() {
+        assert_eq!(
+            parse_endpoint_list(" https://a/api , ,https://b/api,"),
+            vec!["https://a/api".to_owned(), "https://b/api".to_owned()]
+        );
+        assert!(parse_endpoint_list(" , ").is_empty());
+    }
+
+    /// Serves a canned Overpass response on a local port, so the fallback
+    /// test never touches the network.
+    fn spawn_fake_overpass() -> String {
+        use actix_web::{web, App, HttpResponse, HttpServer};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = HttpServer::new(|| {
+            App::new().route(
+                "/api/interpreter",
+                web::post().to(|| async {
+                    HttpResponse::Ok().body(
+                        r#"{"elements":[{"type":"node","id":7,"lat":47.6,"lon":-122.3,
+                            "tags":{"amenity":"cafe","name":"Fallback Cafe"}}]}"#,
+                    )
+                }),
+            )
+        })
+        .workers(1)
+        .listen(listener)
+        .unwrap()
+        .run();
+        actix_web::rt::spawn(server);
+        format!("http://127.0.0.1:{port}/api/interpreter")
+    }
+
+    #[actix_web::test]
+    async fn fetch_bbox_falls_back_to_next_endpoint() {
+        let fake = spawn_fake_overpass();
+        let http = reqwest::Client::new();
+        // First endpoint refuses connections; the second answers.
+        let urls = vec!["http://127.0.0.1:1/api/interpreter".to_owned(), fake];
+        let pois = fetch_bbox(&http, &urls, &seattle_bbox()).await.unwrap();
+        assert_eq!(pois.len(), 1);
+        assert_eq!(pois[0].name, "Fallback Cafe");
+    }
+
+    #[actix_web::test]
+    async fn fetch_bbox_fails_when_every_endpoint_fails() {
+        let http = reqwest::Client::new();
+        let urls = vec![
+            "http://127.0.0.1:1/a".to_owned(),
+            "http://127.0.0.1:1/b".to_owned(),
+        ];
+        assert!(fetch_bbox(&http, &urls, &seattle_bbox()).await.is_err());
+        assert!(fetch_bbox(&http, &[], &seattle_bbox()).await.is_err());
     }
 }

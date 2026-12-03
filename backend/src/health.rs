@@ -10,7 +10,8 @@
 //! - `overpass_cache`: the cached Overpass POI/tile tables are readable.
 //! - `map_tiles`: loads the z0 world tile through the tile proxy (cache
 //!   first, OSM on a miss) and checks it is a PNG.
-//! - `overpass`: a tiny live Overpass query parses.
+//! - `overpass`: a tiny live query parses on at least one configured
+//!   Overpass endpoint (each endpoint's result is listed).
 //! - `nominatim`: a live geocode returns a hit.
 
 use std::future::Future;
@@ -27,6 +28,9 @@ use crate::AppState;
 /// Upper bound on any single check, so a hung dependency can't hang the
 /// health endpoint itself.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Per-endpoint budget inside the `overpass` check, under [`CHECK_TIMEOUT`].
+const OVERPASS_PROBE_TIMEOUT: Duration = Duration::from_secs(7);
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -130,10 +134,40 @@ async fn check_overpass(state: &AppState) -> Result<String, String> {
         max_lat: 47.6100,
         max_lng: -122.3415,
     };
-    let pois = crate::overpass::fetch_bbox(&state.http, &state.overpass_url, &bbox)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(format!("{} POIs in sample area", pois.len()))
+    // Probe every endpoint concurrently (just under the check's own timeout)
+    // so the report shows the whole fallback chain. Healthy when any answers,
+    // since `overpass::fetch_bbox` would fall back to it.
+    let mut probes = tokio::task::JoinSet::new();
+    for (i, url) in state.overpass_urls.iter().enumerate() {
+        let (http, url) = (state.http.clone(), url.clone());
+        probes.spawn(async move {
+            let result =
+                crate::overpass::fetch_bbox_from(&http, &url, &bbox, OVERPASS_PROBE_TIMEOUT).await;
+            (i, url, result)
+        });
+    }
+    let mut results = probes.join_all().await;
+    results.sort_by_key(|(i, ..)| *i);
+
+    let any_ok = results.iter().any(|(.., r)| r.is_ok());
+    let detail = results
+        .iter()
+        .map(|(_, url, r)| {
+            let host = url.split('/').nth(2).unwrap_or(url);
+            match r {
+                Ok(pois) => format!("{host}: ok ({} POIs)", pois.len()),
+                Err(e) => format!("{host}: {e}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if any_ok {
+        Ok(detail)
+    } else if detail.is_empty() {
+        Err("no Overpass endpoints configured".to_owned())
+    } else {
+        Err(detail)
+    }
 }
 
 async fn check_nominatim(state: &AppState) -> Result<String, String> {

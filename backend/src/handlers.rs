@@ -365,7 +365,7 @@ async fn list_overpass_places(
     if !bbox.is_valid() {
         return Err(ApiError::BadRequest("invalid bounding box".to_owned()));
     }
-    overpass::ensure_bbox_cached(&state.pool, &state.http, &state.overpass_url, &bbox).await?;
+    overpass::ensure_bbox_cached(&state.pool, &state.http, &state.overpass_urls, &bbox).await?;
     let pois = db::list_overpass_pois(&state.pool, &bbox, q.q.as_deref()).await?;
     Ok(HttpResponse::Ok().json(pois))
 }
