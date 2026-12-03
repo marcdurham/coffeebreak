@@ -10,10 +10,11 @@
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 
-use actix_web::web::{Data, Json, Path, ServiceConfig};
+use actix_web::web::{Data, Json, Path, Query, ServiceConfig};
 use actix_web::{delete, get, patch, post, HttpResponse};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use shared::events::{EventLogQuery, EventType};
 use shared::{validate_password, validate_username, ImportSummary};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -21,6 +22,7 @@ use uuid::Uuid;
 use crate::auth::{hash_password, run_blocking, AdminUser};
 use crate::db;
 use crate::error::ApiError;
+use crate::events::{self, change_text, ClientInfo, Event};
 use crate::AppState;
 
 pub const ADMIN_USERNAME: &str = "admin";
@@ -38,7 +40,8 @@ pub fn configure(cfg: &mut ServiceConfig) {
         .service(get_user_detail)
         .service(update_user)
         .service(delete_user)
-        .service(get_user_activity);
+        .service(get_user_activity)
+        .service(list_events);
 }
 
 /// Creates the `admin` account with [`DEFAULT_ADMIN_PASSWORD`] if no user
@@ -160,8 +163,27 @@ pub struct ExportSavedPlace {
 /// `GET /api/admin/export` — the whole database as one downloadable JSON
 /// file (no password hashes, no sessions).
 #[get("/api/admin/export")]
-async fn export_data(state: Data<AppState>, admin: AdminUser) -> Result<HttpResponse, ApiError> {
+async fn export_data(
+    state: Data<AppState>,
+    admin: AdminUser,
+    client: ClientInfo,
+) -> Result<HttpResponse, ApiError> {
     let data = collect_export(&state.pool).await?;
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(
+            EventType::AdminExport,
+            format!(
+                "Exported a backup ({} accounts, {} places, {} reviews)",
+                data.users.len(),
+                data.places.len(),
+                data.reviews.len()
+            ),
+        )
+        .actor(Some(admin.0.id), &admin.0.username),
+    )
+    .await;
     tracing::info!(
         admin_id = %admin.0.id,
         admin_username = %admin.0.username,
@@ -275,9 +297,27 @@ pub struct UpdateUser {
 async fn import_data(
     state: Data<AppState>,
     admin: AdminUser,
+    client: ClientInfo,
     body: Json<ExportData>,
 ) -> Result<HttpResponse, ApiError> {
     let summary = run_import(&state.pool, admin.0.id, body.into_inner()).await?;
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(
+            EventType::AdminImport,
+            format!(
+                "Imported a backup, replacing all data ({} accounts, {} places, {} reviews, \
+                 {} new passwords issued)",
+                summary.users,
+                summary.places,
+                summary.reviews,
+                summary.new_passwords.len()
+            ),
+        )
+        .actor(Some(admin.0.id), &admin.0.username),
+    )
+    .await;
     tracing::warn!(
         admin_id = %admin.0.id,
         admin_username = %admin.0.username,
@@ -492,6 +532,7 @@ async fn run_import(
 async fn update_user(
     state: Data<AppState>,
     admin: AdminUser,
+    client: ClientInfo,
     path: Path<Uuid>,
     body: Json<UpdateUser>,
 ) -> Result<HttpResponse, ApiError> {
@@ -683,6 +724,39 @@ async fn update_user(
     .flatten()
     .collect();
     if !changed_fields.is_empty() {
+        let mut described = Vec::new();
+        if let Some(name) = new.username.as_ref().filter(|n| **n != user.username) {
+            described.push(change_text("Username", &user.username, name));
+        }
+        if new.password.is_some() {
+            described.push("Password reset".to_owned());
+        }
+        if let Some(a) = new.is_admin.filter(|a| *a != user.is_admin) {
+            described.push(change_text(
+                "Admin",
+                shared::bool_label(&user.is_admin.to_string()),
+                shared::bool_label(&a.to_string()),
+            ));
+        }
+        if let Some(g) = new.given_name.as_ref().filter(|g| **g != user.given_name) {
+            described.push(change_text("Given name", &user.given_name, g));
+        }
+        if let Some(f) = new.family_name.as_ref().filter(|f| **f != user.family_name) {
+            described.push(change_text("Family name", &user.family_name, f));
+        }
+        let shown_name = new.username.as_deref().unwrap_or(&user.username);
+        events::log(
+            &state.pool,
+            &client,
+            Event::new(
+                EventType::AdminUserEdited,
+                format!("Edited user {shown_name} — {}", described.join("; ")),
+            )
+            .actor(Some(admin.0.id), &admin.0.username)
+            .user(target_id, shown_name)
+            .details(json!({ "fields": changed_fields })),
+        )
+        .await;
         tracing::info!(
             admin_id = %admin.0.id,
             target_user_id = %target_id,
@@ -715,6 +789,7 @@ async fn update_user(
 async fn delete_user(
     state: Data<AppState>,
     admin: AdminUser,
+    client: ClientInfo,
     path: Path<Uuid>,
 ) -> Result<HttpResponse, ApiError> {
     let target_id = *path;
@@ -740,6 +815,17 @@ async fn delete_user(
         target_username = %target_user.username,
         "admin deleted a user account"
     );
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(
+            EventType::AdminUserDeleted,
+            format!("Deleted user {}", target_user.username),
+        )
+        .actor(Some(admin.0.id), &admin.0.username)
+        .user(target_id, &target_user.username),
+    )
+    .await;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -757,6 +843,19 @@ async fn get_user_activity(
         .ok_or(ApiError::NotFound)?;
     let entries = db::list_user_activity(&state.pool, user.id, &user.username, 50).await?;
     Ok(HttpResponse::Ok().json(entries))
+}
+
+/// `GET /api/admin/events` — the app-wide event log, newest first, with
+/// optional category / event type / text filters and id-based paging. See
+/// [`shared::events::EventLogQuery`].
+#[get("/api/admin/events")]
+async fn list_events(
+    state: Data<AppState>,
+    _admin: AdminUser,
+    query: Query<EventLogQuery>,
+) -> Result<HttpResponse, ApiError> {
+    let page = events::list(&state.pool, &query).await?;
+    Ok(HttpResponse::Ok().json(page))
 }
 
 fn generate_password() -> String {

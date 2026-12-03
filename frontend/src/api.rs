@@ -2,6 +2,7 @@
 
 use gloo_net::http::{Request, RequestBuilder, Response};
 use gloo_storage::{LocalStorage, SessionStorage, Storage};
+use shared::events::{EventLogPage, EventLogQuery};
 use shared::{
     encode_query_component, ActivityEntry, AuthSession, ChangePassword, Credentials, ImportSummary,
     Invitation, InviteNameUpdate, InvitesOverview, MapsLinkResult, NewInvite, NewPlace, NewReview,
@@ -449,6 +450,21 @@ pub async fn fetch_user_activity(id: Uuid) -> ApiResult<Vec<ActivityEntry>> {
         .map_err(err)?;
     if res.status() >= 400 {
         return Err(error_message(res, "could not load activity").await);
+    }
+    res.json().await.map_err(err)
+}
+
+/// One page of the app-wide event log — admin only.
+pub async fn fetch_event_log(q: &EventLogQuery) -> ApiResult<EventLogPage> {
+    let qs = q.to_query_string();
+    let url = if qs.is_empty() {
+        "/api/admin/events".to_owned()
+    } else {
+        format!("/api/admin/events?{qs}")
+    };
+    let res = with_auth(Request::get(&url)).send().await.map_err(err)?;
+    if res.status() >= 400 {
+        return Err(error_message(res, "could not load the event log").await);
     }
     res.json().await.map_err(err)
 }

@@ -341,13 +341,14 @@ fn amenities_text<S: AsRef<str>>(amenities: &[S]) -> String {
 
 /// Applies an edit to a place and records one `place_edits` audit row per
 /// changed field — what changed (old and new value), when, and by whom.
-/// Returns how many fields actually changed; a no-op edit writes nothing.
+/// Returns the changed fields as `(field, old, new)`; a no-op edit writes
+/// nothing and returns an empty list.
 pub async fn update_place(
     pool: &PgPool,
     id: Uuid,
     user_id: Uuid,
     f: &UpdateFields,
-) -> Result<usize, ApiError> {
+) -> Result<Vec<(&'static str, String, String)>, ApiError> {
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
         "SELECT name, place_type, lat, lng, address, door_ft, door_note, parking, \
@@ -414,7 +415,7 @@ pub async fn update_place(
     );
 
     if changes.is_empty() {
-        return Ok(0);
+        return Ok(changes);
     }
 
     sqlx::query(
@@ -453,7 +454,7 @@ pub async fn update_place(
     }
 
     tx.commit().await?;
-    Ok(changes.len())
+    Ok(changes)
 }
 
 /// A place's edit history, most recent first.

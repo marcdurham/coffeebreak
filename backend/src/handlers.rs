@@ -1,6 +1,8 @@
 use actix_web::web::{Data, Json, Path, Query, ServiceConfig};
 use actix_web::{delete, get, post, put, HttpResponse};
 use serde::Deserialize;
+use serde_json::json;
+use shared::events::EventType;
 use shared::{
     parse_latlng, BBox, NewPlace, NewReview, PlaceSource, PlacesQuery, PromotePoi, UpdatePlace,
 };
@@ -9,6 +11,7 @@ use uuid::Uuid;
 use crate::auth::AuthUser;
 use crate::db;
 use crate::error::ApiError;
+use crate::events::{self, change_text, ClientInfo, Event};
 use crate::geocode;
 use crate::maps_link;
 use crate::overpass;
@@ -92,6 +95,7 @@ async fn get_place(
 async fn create_place(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     body: Json<NewPlace>,
 ) -> Result<HttpResponse, ApiError> {
     let new = body.into_inner();
@@ -151,6 +155,21 @@ async fn create_place(
     };
     db::insert_review(&state.pool, &review).await?;
     tracing::info!(place_id = %id, user_id = %user.id, name = %place.name, "place created");
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(EventType::PlaceCreated, format!("Added {}", place.name))
+            .actor(Some(user.id), &user.username)
+            .place(id, &place.name)
+            .details(json!({ "address": place.address, "lat": lat, "lng": lng })),
+    )
+    .await;
+    events::log(
+        &state.pool,
+        &client,
+        rating_event(&user, id, &place.name, new.clean, new.coffee, new.food),
+    )
+    .await;
     let detail = db::get_place(&state.pool, id, None).await?;
     Ok(HttpResponse::Created().json(detail))
 }
@@ -161,6 +180,7 @@ async fn create_place(
 async fn update_place(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     id: Path<Uuid>,
     body: Json<UpdatePlace>,
 ) -> Result<HttpResponse, ApiError> {
@@ -215,9 +235,31 @@ async fn update_place(
             .filter(|h| !h.is_empty()),
     };
     let place_id = *id;
-    db::update_place(&state.pool, place_id, user.id, &fields).await?;
+    let changes = db::update_place(&state.pool, place_id, user.id, &fields).await?;
     tracing::info!(%place_id, user_id = %user.id, "place updated");
     let detail = db::get_place(&state.pool, place_id, None).await?;
+    if !changes.is_empty() {
+        let described: Vec<String> = changes
+            .iter()
+            .map(|(field, old, new)| change_text(shared::edit_field_label(field), old, new))
+            .collect();
+        let details: Vec<_> = changes
+            .iter()
+            .map(|(field, old, new)| json!({ "field": field, "old": old, "new": new }))
+            .collect();
+        events::log(
+            &state.pool,
+            &client,
+            Event::new(
+                EventType::PlaceEdited,
+                format!("Edited {} — {}", detail.summary.name, described.join("; ")),
+            )
+            .actor(Some(user.id), &user.username)
+            .place(place_id, &detail.summary.name)
+            .details(json!({ "changes": details })),
+        )
+        .await;
+    }
     Ok(HttpResponse::Ok().json(detail))
 }
 
@@ -228,11 +270,22 @@ async fn update_place(
 async fn delete_place(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     id: Path<Uuid>,
 ) -> Result<HttpResponse, ApiError> {
     let place_id = *id;
+    // Look the name up first: a deleted place no longer loads.
+    let name = place_name(&state, place_id).await;
     db::delete_place(&state.pool, place_id, user.id).await?;
     tracing::info!(%place_id, user_id = %user.id, "place deleted");
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(EventType::PlaceDeleted, format!("Deleted {name}"))
+            .actor(Some(user.id), &user.username)
+            .place(place_id, name),
+    )
+    .await;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -248,6 +301,7 @@ async fn list_place_edits(state: Data<AppState>, id: Path<Uuid>) -> Result<HttpR
 async fn create_review(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     id: Path<Uuid>,
     body: Json<NewReview>,
 ) -> Result<HttpResponse, ApiError> {
@@ -272,6 +326,19 @@ async fn create_review(
         "review created"
     );
     let detail = db::get_place(&state.pool, place_id, None).await?;
+    events::log(
+        &state.pool,
+        &client,
+        rating_event(
+            &user,
+            place_id,
+            &detail.summary.name,
+            body.clean,
+            body.coffee,
+            body.food,
+        ),
+    )
+    .await;
     Ok(HttpResponse::Created().json(detail))
 }
 
@@ -288,22 +355,42 @@ async fn list_saved(
 #[put("/api/devices/{device_id}/saved/{place_id}")]
 async fn save_place(
     state: Data<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
+    client: ClientInfo,
     path: Path<(String, Uuid)>,
 ) -> Result<HttpResponse, ApiError> {
     let (device_id, place_id) = path.into_inner();
     db::save_place(&state.pool, &device_id, place_id).await?;
+    let name = place_name(&state, place_id).await;
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(EventType::PlaceSaved, format!("Saved {name}"))
+            .actor(Some(user.id), &user.username)
+            .place(place_id, name),
+    )
+    .await;
     Ok(HttpResponse::NoContent().finish())
 }
 
 #[delete("/api/devices/{device_id}/saved/{place_id}")]
 async fn unsave_place(
     state: Data<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
+    client: ClientInfo,
     path: Path<(String, Uuid)>,
 ) -> Result<HttpResponse, ApiError> {
     let (device_id, place_id) = path.into_inner();
     db::unsave_place(&state.pool, &device_id, place_id).await?;
+    let name = place_name(&state, place_id).await;
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(EventType::PlaceUnsaved, format!("Unsaved {name}"))
+            .actor(Some(user.id), &user.username)
+            .place(place_id, name),
+    )
+    .await;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -377,6 +464,7 @@ async fn list_overpass_places(
 async fn promote_overpass_poi(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     body: Json<PromotePoi>,
 ) -> Result<HttpResponse, ApiError> {
     let cached = db::get_overpass_poi_row(&state.pool, &body.poi_id).await?;
@@ -398,10 +486,54 @@ async fn promote_overpass_poi(
     };
     let (id, created) = db::promote_overpass_poi(&state.pool, &body.poi_id, &insert).await?;
     let detail = db::get_place(&state.pool, id, None).await?;
+    if created {
+        events::log(
+            &state.pool,
+            &client,
+            Event::new(
+                EventType::PlacePromoted,
+                format!("Added {} from OpenStreetMap", detail.summary.name),
+            )
+            .actor(Some(user.id), &user.username)
+            .place(id, &detail.summary.name)
+            .details(json!({ "osm_id": body.poi_id })),
+        )
+        .await;
+    }
     Ok(if created {
         HttpResponse::Created()
     } else {
         HttpResponse::Ok()
     }
     .json(detail))
+}
+
+/// A place's name for a log entry, or its id if it can't be loaded.
+async fn place_name(state: &AppState, id: Uuid) -> String {
+    match db::get_place(&state.pool, id, None).await {
+        Ok(p) => p.summary.name,
+        Err(_) => id.to_string(),
+    }
+}
+
+/// The "Rated X — cleanliness n/5, …" event for a review.
+fn rating_event(
+    user: &AuthUser,
+    place_id: Uuid,
+    place_name: &str,
+    clean: i16,
+    coffee: Option<i16>,
+    food: Option<i16>,
+) -> Event {
+    let mut summary = format!("Rated {place_name} — cleanliness {clean}/5");
+    if let Some(c) = coffee {
+        summary.push_str(&format!(", coffee {c}/5"));
+    }
+    if let Some(f) = food {
+        summary.push_str(&format!(", food {f}/5"));
+    }
+    Event::new(EventType::RatingPosted, summary)
+        .actor(Some(user.id), &user.username)
+        .place(place_id, place_name)
+        .details(json!({ "clean": clean, "coffee": coffee, "food": food }))
 }

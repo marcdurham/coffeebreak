@@ -3418,3 +3418,335 @@ async fn health_rejects_a_cached_tile_that_is_not_a_png(pool: PgPool) {
     let body: serde_json::Value = read_body_json(call_service(&app, req).await).await;
     assert!(!health_checks(&body)["map_tiles"]);
 }
+
+// ---- Admin event log ----
+
+/// `GET /api/admin/events` as `token`, with `query` appended verbatim.
+async fn fetch_events<S, B>(app: &S, token: &str, query: &str) -> shared::events::EventLogPage
+where
+    S: Service<actix_http::Request, Response = ServiceResponse<B>, Error = actix_web::Error>,
+    B: MessageBody,
+{
+    let req = TestRequest::get()
+        .uri(&format!("/api/admin/events{query}"))
+        .insert_header(auth(token))
+        .to_request();
+    let res = call_service(app, req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    read_body_json(res).await
+}
+
+fn event_types(page: &shared::events::EventLogPage) -> Vec<&str> {
+    page.events.iter().map(|e| e.event_type.as_str()).collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn event_log_records_sign_ins_places_ratings_and_saves(pool: PgPool) {
+    let app = app(pool.clone()).await;
+    let token = register(&app, &pool, "scout-one").await;
+
+    // A place (which also posts its first rating), an edit, a rating,
+    // a save and an unsave, then a delete.
+    let req = TestRequest::post()
+        .uri("/api/places")
+        .insert_header(auth(&token))
+        .set_json(new_place_json("Camber Coffee"))
+        .to_request();
+    let created: PlaceDetail = read_body_json(call_service(&app, req).await).await;
+    let place_id = created.summary.id;
+
+    let mut body = update_place_json();
+    body["name"] = json!("Camber Coffee House");
+    let req = TestRequest::put()
+        .uri(&format!("/api/places/{place_id}"))
+        .insert_header(auth(&token))
+        .set_json(body)
+        .to_request();
+    assert_eq!(call_service(&app, req).await.status(), StatusCode::OK);
+
+    let req = TestRequest::post()
+        .uri(&format!("/api/places/{place_id}/reviews"))
+        .insert_header(auth(&token))
+        .set_json(json!({ "device_id": "test-device-1", "clean": 3, "coffee": 5, "text": "" }))
+        .to_request();
+    assert_eq!(call_service(&app, req).await.status(), StatusCode::CREATED);
+
+    for method in ["PUT", "DELETE"] {
+        let req = TestRequest::default()
+            .method(method.parse().unwrap())
+            .uri(&format!("/api/devices/test-device-1/saved/{place_id}"))
+            .insert_header(auth(&token))
+            .to_request();
+        assert_eq!(
+            call_service(&app, req).await.status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    let req = TestRequest::delete()
+        .uri(&format!("/api/places/{place_id}"))
+        .insert_header(auth(&token))
+        .to_request();
+    assert_eq!(
+        call_service(&app, req).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // Failed sign-ins: wrong password, and a username with no account.
+    for username in ["scout-one", "nobody-here"] {
+        let req = TestRequest::post()
+            .uri("/api/auth/login")
+            .set_json(json!({ "username": username, "password": "not-the-password" }))
+            .to_request();
+        assert_eq!(
+            call_service(&app, req).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // A successful sign-in from behind the proxy, then a sign-out.
+    let req = TestRequest::post()
+        .uri("/api/auth/login")
+        .insert_header(("X-Forwarded-For", "203.0.113.7, 10.0.0.2"))
+        .insert_header(("User-Agent", "TestBrowser/1.0"))
+        .set_json(json!({ "username": "scout-one", "password": TEST_PASSWORD }))
+        .to_request();
+    let session: AuthSession = read_body_json(call_service(&app, req).await).await;
+    let req = TestRequest::post()
+        .uri("/api/auth/logout")
+        .insert_header(auth(&session.token))
+        .to_request();
+    assert_eq!(
+        call_service(&app, req).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let admin = login_admin(&app, &pool).await;
+    let page = fetch_events(&app, &admin.token, "").await;
+    assert_eq!(
+        event_types(&page),
+        vec![
+            "login", // the admin's own sign-in, newest first
+            "logout",
+            "login",
+            "login_failed",
+            "login_failed",
+            "place_deleted",
+            "place_unsaved",
+            "place_saved",
+            "rating_posted",
+            "place_edited",
+            "rating_posted",
+            "place_created",
+            "registered",
+        ]
+    );
+    let find = |t: &str| page.events.iter().find(|e| e.event_type == t).unwrap();
+    assert_eq!(find("place_created").summary, "Added Camber Coffee");
+    assert_eq!(find("place_created").actor_name, "scout-one");
+    assert_eq!(find("place_created").subject_id, place_id.to_string());
+    assert_eq!(
+        find("place_edited").summary,
+        "Edited Camber Coffee House — Name: Camber Coffee → Camber Coffee House"
+    );
+    assert_eq!(
+        page.events[8].summary,
+        "Rated Camber Coffee House — cleanliness 3/5, coffee 5/5"
+    );
+    assert_eq!(find("place_deleted").summary, "Deleted Camber Coffee House");
+    assert_eq!(
+        page.events[3].summary,
+        "Failed sign-in: no account named \"nobody-here\""
+    );
+    assert_eq!(page.events[3].actor_name, "nobody-here");
+    assert_eq!(page.events[4].summary, "Failed sign-in: wrong password");
+    let user_login = &page.events[2];
+    assert_eq!(user_login.actor_name, "scout-one");
+    assert_eq!(user_login.ip, "203.0.113.7");
+    assert_eq!(user_login.user_agent, "TestBrowser/1.0");
+    assert!(page.events.iter().all(|e| !e.time_ago.is_empty()));
+    assert_eq!(page.next_before, None);
+
+    // Category filter: sign-ins only.
+    let sign_ins = fetch_events(&app, &admin.token, "?category=sign_in").await;
+    assert_eq!(
+        event_types(&sign_ins),
+        vec![
+            "login",
+            "logout",
+            "login",
+            "login_failed",
+            "login_failed",
+            "registered"
+        ]
+    );
+    // Event type filter.
+    let failed = fetch_events(&app, &admin.token, "?event_type=login_failed").await;
+    assert_eq!(failed.events.len(), 2);
+    // Text search covers summary, actor, subject and IP — case-insensitive,
+    // with LIKE wildcards matched literally.
+    let by_ip = fetch_events(&app, &admin.token, "?q=203.0.113").await;
+    assert_eq!(event_types(&by_ip), vec!["login"]);
+    let by_name = fetch_events(&app, &admin.token, "?q=camber%20coffee%20HOUSE").await;
+    assert_eq!(by_name.events.len(), 5);
+    let wildcard = fetch_events(&app, &admin.token, "?q=%25").await;
+    assert!(wildcard.events.is_empty());
+
+    // Paging: 5 at a time walks the whole log once, newest first.
+    let mut seen = Vec::new();
+    let mut query = "?limit=5".to_owned();
+    loop {
+        let page = fetch_events(&app, &admin.token, &query).await;
+        assert!(page.events.len() <= 5);
+        seen.extend(page.events.iter().map(|e| e.id));
+        match page.next_before {
+            Some(before) => query = format!("?limit=5&before={before}"),
+            None => break,
+        }
+    }
+    let all: Vec<i64> = fetch_events(&app, &admin.token, "")
+        .await
+        .events
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(seen, all);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn event_log_is_admin_only(pool: PgPool) {
+    let app = app(pool.clone()).await;
+    let req = TestRequest::get().uri("/api/admin/events").to_request();
+    assert_eq!(
+        call_service(&app, req).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let token = register(&app, &pool, "scout-one").await;
+    let req = TestRequest::get()
+        .uri("/api/admin/events")
+        .insert_header(auth(&token))
+        .to_request();
+    assert_eq!(
+        call_service(&app, req).await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn event_log_records_account_invite_and_admin_actions(pool: PgPool) {
+    let app = app(pool.clone()).await;
+    let token = register(&app, &pool, "scout-one").await;
+    let user_id = token_user_id(&pool, "scout-one").await;
+
+    // Own account: name change, a failed and a successful password change.
+    let req = TestRequest::patch()
+        .uri("/api/auth/profile")
+        .insert_header(auth(&token))
+        .set_json(json!({ "given_name": "Sam" }))
+        .to_request();
+    assert_eq!(
+        call_service(&app, req).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    for (current, expected) in [
+        ("not-the-password", StatusCode::BAD_REQUEST),
+        (TEST_PASSWORD, StatusCode::NO_CONTENT),
+    ] {
+        let req = TestRequest::put()
+            .uri("/api/auth/password")
+            .insert_header(auth(&token))
+            .set_json(json!({
+                "current_password": current,
+                "new_password": "another-good-password",
+            }))
+            .to_request();
+        assert_eq!(call_service(&app, req).await.status(), expected);
+    }
+
+    // Invites: create, rename, revoke.
+    let req = TestRequest::post()
+        .uri("/api/invites")
+        .insert_header(auth(&token))
+        .set_json(json!({ "name": "Alex" }))
+        .to_request();
+    let invite: Invitation = read_body_json(call_service(&app, req).await).await;
+    let req = TestRequest::put()
+        .uri(&format!("/api/invites/{}/name", invite.code))
+        .insert_header(auth(&token))
+        .set_json(json!({ "name": "Alexis" }))
+        .to_request();
+    assert_eq!(
+        call_service(&app, req).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let req = TestRequest::delete()
+        .uri(&format!("/api/invites/{}", invite.code))
+        .insert_header(auth(&token))
+        .to_request();
+    assert_eq!(
+        call_service(&app, req).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // Admin: edit, then delete the account — its history must survive.
+    let admin = login_admin(&app, &pool).await;
+    let req = TestRequest::patch()
+        .uri(&format!("/api/admin/users/{user_id}"))
+        .insert_header(auth(&admin.token))
+        .set_json(json!({ "is_admin": true, "family_name": "Lee" }))
+        .to_request();
+    assert_eq!(call_service(&app, req).await.status(), StatusCode::OK);
+    let req = TestRequest::delete()
+        .uri(&format!("/api/admin/users/{user_id}"))
+        .insert_header(auth(&admin.token))
+        .to_request();
+    assert_eq!(
+        call_service(&app, req).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let req = TestRequest::get()
+        .uri("/api/admin/export")
+        .insert_header(auth(&admin.token))
+        .to_request();
+    assert_eq!(call_service(&app, req).await.status(), StatusCode::OK);
+
+    let page = fetch_events(&app, &admin.token, "").await;
+    assert_eq!(
+        event_types(&page),
+        vec![
+            "admin_export",
+            "admin_user_deleted",
+            "admin_user_edited",
+            "login",
+            "invite_revoked",
+            "invite_renamed",
+            "invite_created",
+            "password_changed",
+            "password_change_failed",
+            "profile_changed",
+            "registered",
+        ]
+    );
+    let summaries: Vec<&str> = page.events.iter().map(|e| e.summary.as_str()).collect();
+    assert_eq!(summaries[1], "Deleted user scout-one");
+    assert_eq!(
+        summaries[2],
+        "Edited user scout-one — Admin: No → Yes; Family name: (empty) → Lee"
+    );
+    assert_eq!(page.events[2].actor_name, "admin");
+    assert_eq!(summaries[4], format!("Revoked invite {}", invite.code));
+    assert_eq!(
+        summaries[5],
+        format!("Renamed invite {} to Alexis", invite.code)
+    );
+    assert_eq!(summaries[6], "Created invite for Alex");
+    assert_eq!(summaries[9], "Given name: (empty) → Sam");
+    // The deleted account's own events are still attributed to it.
+    assert_eq!(page.events[10].actor_name, "scout-one");
+
+    let admin_only = fetch_events(&app, &admin.token, "?category=admin").await;
+    assert_eq!(
+        event_types(&admin_only),
+        vec!["admin_export", "admin_user_deleted", "admin_user_edited"]
+    );
+}

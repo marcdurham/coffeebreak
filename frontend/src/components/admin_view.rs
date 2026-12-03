@@ -26,6 +26,16 @@ pub fn admin_view(props: &AdminViewProps) -> Html {
         let navigator = navigator.clone();
         Callback::from(move |_| navigator.push(&Route::Users))
     };
+    let go_to_log = {
+        let navigator = navigator.clone();
+        Callback::from(move |_| navigator.push(&Route::EventLog))
+    };
+    let go_to_sign_in_log = {
+        let navigator = navigator.clone();
+        Callback::from(move |_| {
+            let _ = navigator.push_with_query(&Route::EventLog, &[("category", "sign_in")]);
+        })
+    };
 
     let is_admin = props.auth.as_ref().is_some_and(|s| s.is_admin);
     if !is_admin {
@@ -112,10 +122,16 @@ pub fn admin_view(props: &AdminViewProps) -> Html {
             </div>
 
             <button
-                class="alt-auth-btn mb-md"
+                class="alt-auth-btn mb-sm"
                 onclick={go_to_users}
             >
                 <span class="mi">{"people"}</span>{"View users"}
+            </button>
+            <button class="alt-auth-btn mb-sm" onclick={go_to_log}>
+                <span class="mi">{"history"}</span>{"Activity log"}
+            </button>
+            <button class="alt-auth-btn mb-md" onclick={go_to_sign_in_log}>
+                <span class="mi">{"login"}</span>{"Sign-in log"}
             </button>
 
             <div class="field-label">{"Export"}</div>

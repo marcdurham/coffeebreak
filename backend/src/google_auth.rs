@@ -21,10 +21,13 @@ use actix_web::{get, post, HttpResponse};
 use serde::Deserialize;
 use serde_json::json;
 use shared::encode_query_component;
+use shared::events::EventType;
+use uuid::Uuid;
 
 use crate::auth::{start_session, AuthUser};
 use crate::db;
 use crate::error::ApiError;
+use crate::events::{self, ClientInfo, Event};
 use crate::AppState;
 
 pub fn configure(cfg: &mut ServiceConfig) {
@@ -170,7 +173,11 @@ async fn google_link_start(state: Data<AppState>, user: AuthUser) -> HttpRespons
 /// require a configured Google OAuth client — an existing link may
 /// predate a config change, and removing it needs nothing from Google.
 #[post("/api/auth/google/unlink")]
-async fn google_unlink(state: Data<AppState>, user: AuthUser) -> Result<HttpResponse, ApiError> {
+async fn google_unlink(
+    state: Data<AppState>,
+    user: AuthUser,
+    client: ClientInfo,
+) -> Result<HttpResponse, ApiError> {
     db::unlink_google_account(&state.pool, user.id).await?;
     db::record_activity(
         &state.pool,
@@ -183,6 +190,14 @@ async fn google_unlink(state: Data<AppState>, user: AuthUser) -> Result<HttpResp
     )
     .await?;
     tracing::info!(user_id = %user.id, username = %user.username, "google account unlinked");
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(EventType::GoogleUnlinked, "Unlinked Google account")
+            .actor(Some(user.id), &user.username)
+            .user(user.id, &user.username),
+    )
+    .await;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -302,18 +317,44 @@ fn redirect_linked(app_base_url: &str) -> HttpResponse {
 /// returning a JSON error — this is a top-level browser navigation, not an
 /// API call the frontend can inspect directly.
 #[get("/api/auth/google/callback")]
-async fn google_callback(state: Data<AppState>, query: Query<CallbackQuery>) -> HttpResponse {
+async fn google_callback(
+    state: Data<AppState>,
+    client: ClientInfo,
+    query: Query<CallbackQuery>,
+) -> HttpResponse {
     let Some(cfg) = &state.google else {
         return redirect_with_error("", "Google sign-in isn't configured on this server");
     };
+    // Records a failed Google round trip; `who` is the Google email when
+    // known by then.
+    let failed = |reason: String, who: String| {
+        let (state, client) = (state.clone(), client.clone());
+        async move {
+            let summary = if who.is_empty() {
+                format!("Google sign-in failed: {reason}")
+            } else {
+                format!("Google sign-in failed for {who}: {reason}")
+            };
+            events::log(
+                &state.pool,
+                &client,
+                Event::new(EventType::GoogleLoginFailed, summary)
+                    .actor(None, who)
+                    .details(json!({ "reason": reason })),
+            )
+            .await;
+        }
+    };
 
     if let Some(err) = &query.error {
+        failed(format!("cancelled ({err})"), String::new()).await;
         return redirect_with_error(
             &cfg.app_base_url,
             &format!("Google sign-in was cancelled ({err})"),
         );
     }
     let (Some(code), Some(state_token)) = (&query.code, &query.state) else {
+        failed("incomplete response".to_owned(), String::new()).await;
         return redirect_with_error(&cfg.app_base_url, "Google sign-in response was incomplete");
     };
 
@@ -322,15 +363,20 @@ async fn google_callback(state: Data<AppState>, query: Query<CallbackQuery>) -> 
     {
         Ok(Some(v)) => v,
         Ok(None) => {
-            return redirect_with_error(&cfg.app_base_url, "that sign-in link expired — try again")
+            failed("sign-in link expired".to_owned(), String::new()).await;
+            return redirect_with_error(&cfg.app_base_url, "that sign-in link expired — try again");
         }
-        Err(e) => return redirect_with_error(&cfg.app_base_url, &e.to_string()),
+        Err(e) => {
+            failed(e.to_string(), String::new()).await;
+            return redirect_with_error(&cfg.app_base_url, &e.to_string());
+        }
     };
 
     let token = match exchange_code(&state.http, cfg, code).await {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = %e, "google token exchange failed");
+            failed(format!("token exchange failed ({e})"), String::new()).await;
             return redirect_with_error(&cfg.app_base_url, "couldn't complete sign-in with Google");
         }
     };
@@ -338,10 +384,12 @@ async fn google_callback(state: Data<AppState>, query: Query<CallbackQuery>) -> 
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(error = %e, "google userinfo fetch failed");
+            failed(format!("profile fetch failed ({e})"), String::new()).await;
             return redirect_with_error(&cfg.app_base_url, "couldn't read your Google profile");
         }
     };
     if !profile.email_verified {
+        failed("email not verified".to_owned(), profile.email.clone()).await;
         return redirect_with_error(
             &cfg.app_base_url,
             "your Google account's email isn't verified",
@@ -367,10 +415,28 @@ async fn google_callback(state: Data<AppState>, query: Query<CallbackQuery>) -> 
         {
             Ok(()) => {
                 tracing::info!(user_id = %user_id, email = %profile.email, "google account linked");
+                let username = username_of(&state, user_id).await;
+                events::log(
+                    &state.pool,
+                    &client,
+                    Event::new(
+                        EventType::GoogleLinked,
+                        format!("Linked Google account {}", profile.email),
+                    )
+                    .actor(Some(user_id), &username)
+                    .user(user_id, &username)
+                    .details(json!({ "email": profile.email })),
+                )
+                .await;
                 redirect_linked(&cfg.app_base_url)
             }
             Err(e) => {
                 tracing::warn!(error = %e, user_id = %user_id, "google account link failed");
+                failed(
+                    format!("couldn't link account ({e})"),
+                    profile.email.clone(),
+                )
+                .await;
                 redirect_with_error(&cfg.app_base_url, &e.to_string())
             }
         };
@@ -390,6 +456,7 @@ async fn google_callback(state: Data<AppState>, query: Query<CallbackQuery>) -> 
         match db::find_user_by_google_sub(&state.pool, &profile.sub).await {
             Ok(Some(u)) => Ok((u.id, u.username, u.is_admin)),
             Ok(None) => {
+                failed("no account linked".to_owned(), profile.email.clone()).await;
                 return redirect_to_register(
                     &cfg.app_base_url,
                     "No account is linked to that Google login yet. Enter an invite code below, \
@@ -404,24 +471,48 @@ async fn google_callback(state: Data<AppState>, query: Query<CallbackQuery>) -> 
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, %mode, "google sign-in failed");
+            failed(e.to_string(), profile.email.clone()).await;
             return redirect_with_error(&cfg.app_base_url, &e.to_string());
         }
     };
 
     match start_session(&state.pool, user_id, username.clone(), is_admin).await {
         Ok(session) => {
-            if mode == "register" {
+            let event = if mode == "register" {
                 tracing::info!(
                     user_id = %user_id,
                     %username,
                     %invite_code,
                     "user registered via google; invite redeemed"
                 );
+                Event::new(
+                    EventType::GoogleRegistered,
+                    format!("Created account {username} with Google (invite {invite_code})"),
+                )
+                .details(json!({ "email": profile.email, "invite_code": invite_code }))
             } else {
                 tracing::info!(user_id = %user_id, %username, "user logged in via google");
-            }
+                Event::new(EventType::GoogleLogin, "Signed in with Google")
+                    .details(json!({ "email": profile.email }))
+            };
+            events::log(
+                &state.pool,
+                &client,
+                event
+                    .actor(Some(user_id), &username)
+                    .user(user_id, &username),
+            )
+            .await;
             redirect_with_session(&cfg.app_base_url, &session)
         }
         Err(e) => redirect_with_error(&cfg.app_base_url, &e.to_string()),
+    }
+}
+
+/// An account's username for a log entry, or its id if it can't be loaded.
+async fn username_of(state: &AppState, id: Uuid) -> String {
+    match db::find_user_by_id(&state.pool, id).await {
+        Ok(Some(u)) => u.username,
+        _ => id.to_string(),
     }
 }

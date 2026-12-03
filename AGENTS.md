@@ -39,6 +39,21 @@ per-device id in localStorage remains for scoping saved lists and naming
 pre-account reviews. Place cleanliness is the average of its reviews'
 `clean` scores (1–5).
 
+## Event log (admin "Activity log")
+
+Every write endpoint records what happened in the `event_log` table via
+`backend::events::log` — sign-ins and failed attempts, registrations,
+account changes, places added/edited/deleted, ratings, saves, invites and
+admin actions — shown on the admin-only `/admin/log` page. **When you add
+or change a write endpoint, log an event for it**: add an `EventType` in
+`shared/src/events.rs` if none fits, take a `ClientInfo` extractor (IP +
+user agent), and call `events::log` after the change succeeds. Logging is
+best-effort and never fails the request. The table has no foreign keys and
+stores names, not joins, so entries survive deletes and it can move to its
+own database later; don't add FKs to it. The older per-account
+`user_activity` / `place_edits` tables still back the per-user Activity
+pages.
+
 ## App places vs Overpass POIs/Places
 
 The map and list views blend two kinds of location data — keep this

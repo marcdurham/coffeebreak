@@ -40,6 +40,10 @@ pub enum Route {
     /// page, not the tab bar.
     #[at("/admin")]
     Admin,
+    /// Admin-only: the app-wide event log. `?category=sign_in` (etc.)
+    /// preselects a filter — see `shared::events::EventCategory`.
+    #[at("/admin/log")]
+    EventLog,
     /// Admin-only: list all accounts.
     #[at("/users")]
     Users,

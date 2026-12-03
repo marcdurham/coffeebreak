@@ -6,6 +6,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod events;
 pub mod tiles;
 
 pub const EARTH_RADIUS_MI: f64 = 3958.8;

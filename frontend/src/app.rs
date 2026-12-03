@@ -18,6 +18,7 @@ use crate::components::admin_view::AdminView;
 use crate::components::change_password_view::ChangePasswordView;
 use crate::components::detail_view::DetailView;
 use crate::components::edit_user_view::EditUserView;
+use crate::components::event_log_view::EventLogView;
 use crate::components::filters_sheet::{FiltersFor, FiltersSheet};
 use crate::components::invite_view::InviteView;
 use crate::components::list_view::ListView;
@@ -939,6 +940,7 @@ pub fn app() -> Html {
                     Route::Admin => html! {
                         <AdminView auth={(*auth).clone()} on_toast={show_toast.clone()} />
                     },
+                    Route::EventLog => html! { <EventLogView auth={(*auth).clone()} /> },
                     Route::Users => html! {<UsersView />},
                     Route::UserEdit { .. } => html! {
                         <EditUserView auth={(*auth).clone()} on_toast={show_toast.clone()} />

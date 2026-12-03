@@ -4,6 +4,7 @@ pub mod admin;
 pub mod auth;
 pub mod db;
 pub mod error;
+pub mod events;
 pub mod geocode;
 pub mod google_auth;
 pub mod handlers;

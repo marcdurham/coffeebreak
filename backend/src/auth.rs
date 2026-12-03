@@ -15,6 +15,7 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use serde_json::json;
+use shared::events::EventType;
 use shared::{
     validate_invite_name, validate_name, validate_password, validate_username, AuthSession,
     ChangePassword, Credentials, InviteNameUpdate, NewInvite, SetPassword, UpdateProfile,
@@ -23,6 +24,7 @@ use uuid::Uuid;
 
 use crate::db;
 use crate::error::ApiError;
+use crate::events::{self, change_text, ClientInfo, Event};
 use crate::AppState;
 
 pub fn configure(cfg: &mut ServiceConfig) {
@@ -184,6 +186,7 @@ pub(crate) async fn start_session(
 #[post("/api/auth/register")]
 async fn register(
     state: Data<AppState>,
+    client: ClientInfo,
     body: Json<Credentials>,
 ) -> Result<HttpResponse, ApiError> {
     let creds = body.into_inner();
@@ -201,12 +204,28 @@ async fn register(
     let hash = run_blocking(move || hash_password(&password)).await?;
     let user_id = db::register_user(&state.pool, &username, &hash, &invite_code).await?;
     tracing::info!(user_id = %user_id, %username, %invite_code, "user registered; invite redeemed");
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(
+            EventType::Registered,
+            format!("Created account {username} (invite {invite_code})"),
+        )
+        .actor(Some(user_id), &username)
+        .user(user_id, &username)
+        .details(json!({ "invite_code": invite_code })),
+    )
+    .await;
     let session = start_session(&state.pool, user_id, username, false).await?;
     Ok(HttpResponse::Created().json(session))
 }
 
 #[post("/api/auth/login")]
-async fn login(state: Data<AppState>, body: Json<Credentials>) -> Result<HttpResponse, ApiError> {
+async fn login(
+    state: Data<AppState>,
+    client: ClientInfo,
+    body: Json<Credentials>,
+) -> Result<HttpResponse, ApiError> {
     let creds = body.into_inner();
     let bad = || ApiError::Unauthorized("wrong username or password".to_owned());
     let username_attempted = creds.username.trim().to_owned();
@@ -217,6 +236,17 @@ async fn login(state: Data<AppState>, body: Json<Credentials>) -> Result<HttpRes
         Some(u) => u,
         None => {
             tracing::warn!(username = %username_attempted, reason = "unknown username", "login failed");
+            events::log(
+                &state.pool,
+                &client,
+                Event::new(
+                    EventType::LoginFailed,
+                    format!("Failed sign-in: no account named {username_attempted:?}"),
+                )
+                .actor(None, &username_attempted)
+                .details(json!({ "reason": "unknown username" })),
+            )
+            .await;
             return Err(bad());
         }
     };
@@ -237,6 +267,18 @@ async fn login(state: Data<AppState>, body: Json<Credentials>) -> Result<HttpRes
         )
         .await?;
         tracing::warn!(user_id = %user_id, username = %user.username, reason = "google-only account", "login failed");
+        events::log(
+            &state.pool,
+            &client,
+            Event::new(
+                EventType::LoginFailed,
+                "Failed sign-in: account signs in with Google",
+            )
+            .actor(Some(user_id), &user.username)
+            .user(user_id, &user.username)
+            .details(json!({ "reason": "google-only account" })),
+        )
+        .await;
         warn_if_brute_force(&state.pool, user_id, &user.username).await;
         return Err(bad());
     };
@@ -254,19 +296,52 @@ async fn login(state: Data<AppState>, body: Json<Credentials>) -> Result<HttpRes
         )
         .await?;
         tracing::warn!(user_id = %user_id, username = %user.username, reason = "wrong password", "login failed");
+        events::log(
+            &state.pool,
+            &client,
+            Event::new(EventType::LoginFailed, "Failed sign-in: wrong password")
+                .actor(Some(user_id), &user.username)
+                .user(user_id, &user.username)
+                .details(json!({ "reason": "wrong password" })),
+        )
+        .await;
         warn_if_brute_force(&state.pool, user_id, &user.username).await;
         return Err(bad());
     }
     db::record_activity(&state.pool, user_id, "login", "", "", "", Some(user_id)).await?;
     tracing::info!(user_id = %user_id, username = %user.username, "user logged in");
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(EventType::Login, "Signed in")
+            .actor(Some(user_id), &user.username)
+            .user(user_id, &user.username),
+    )
+    .await;
     let session = start_session(&state.pool, user.id, user.username, user.is_admin).await?;
     Ok(HttpResponse::Ok().json(session))
 }
 
 #[post("/api/auth/logout")]
-async fn logout(state: Data<AppState>, req: HttpRequest) -> Result<HttpResponse, ApiError> {
+async fn logout(
+    state: Data<AppState>,
+    req: HttpRequest,
+    user: Option<AuthUser>,
+) -> Result<HttpResponse, ApiError> {
     if let Some(token) = bearer_token(&req) {
         db::delete_session(&state.pool, &token).await?;
+    }
+    // Only a still-valid session is worth logging; an expired token's
+    // sign-out changes nothing.
+    if let Some(user) = user {
+        events::log(
+            &state.pool,
+            &ClientInfo::from_request(&req),
+            Event::new(EventType::Logout, "Signed out")
+                .actor(Some(user.id), &user.username)
+                .user(user.id, &user.username),
+        )
+        .await;
     }
     Ok(HttpResponse::NoContent().finish())
 }
@@ -299,6 +374,7 @@ async fn me(state: Data<AppState>, user: AuthUser) -> HttpResponse {
 async fn update_profile(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     body: Json<UpdateProfile>,
 ) -> Result<HttpResponse, ApiError> {
     let profile = body.into_inner();
@@ -322,8 +398,10 @@ async fn update_profile(
     )
     .await?;
 
+    let mut changed = Vec::new();
     if let Some(new_given) = &profile.given_name {
         if *new_given != before.given_name {
+            changed.push(change_text("Given name", &before.given_name, new_given));
             db::record_activity(
                 &state.pool,
                 user.id,
@@ -338,6 +416,7 @@ async fn update_profile(
     }
     if let Some(new_family) = &profile.family_name {
         if *new_family != before.family_name {
+            changed.push(change_text("Family name", &before.family_name, new_family));
             db::record_activity(
                 &state.pool,
                 user.id,
@@ -350,6 +429,16 @@ async fn update_profile(
             .await?;
         }
     }
+    if !changed.is_empty() {
+        events::log(
+            &state.pool,
+            &client,
+            Event::new(EventType::ProfileChanged, changed.join("; "))
+                .actor(Some(user.id), &user.username)
+                .user(user.id, &user.username),
+        )
+        .await;
+    }
 
     Ok(HttpResponse::NoContent().finish())
 }
@@ -361,6 +450,7 @@ async fn update_profile(
 async fn change_password(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     body: Json<ChangePassword>,
 ) -> Result<HttpResponse, ApiError> {
     let creds = body.into_inner();
@@ -378,6 +468,17 @@ async fn change_password(
     };
     let ok = run_blocking(move || Ok(verify_password(&creds.current_password, &hash))).await?;
     if !ok {
+        events::log(
+            &state.pool,
+            &client,
+            Event::new(
+                EventType::PasswordChangeFailed,
+                "Password change failed: wrong current password",
+            )
+            .actor(Some(user.id), &user.username)
+            .user(user.id, &user.username),
+        )
+        .await;
         return Err(ApiError::BadRequest("current password is wrong".to_owned()));
     }
 
@@ -393,6 +494,14 @@ async fn change_password(
         Some(user.id),
     )
     .await?;
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(EventType::PasswordChanged, "Changed password")
+            .actor(Some(user.id), &user.username)
+            .user(user.id, &user.username),
+    )
+    .await;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -403,6 +512,7 @@ async fn change_password(
 async fn set_password(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     body: Json<SetPassword>,
 ) -> Result<HttpResponse, ApiError> {
     let body = body.into_inner();
@@ -429,6 +539,17 @@ async fn set_password(
         Some(user.id),
     )
     .await?;
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(
+            EventType::PasswordSet,
+            "Added a password to a Google account",
+        )
+        .actor(Some(user.id), &user.username)
+        .user(user.id, &user.username),
+    )
+    .await;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -447,6 +568,7 @@ async fn my_activity(state: Data<AppState>, user: AuthUser) -> Result<HttpRespon
 async fn create_invite(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     body: Json<NewInvite>,
 ) -> Result<HttpResponse, ApiError> {
     let name = body.into_inner().name.trim().to_owned();
@@ -458,6 +580,19 @@ async fn create_invite(
         invite_code = %invite.code,
         "invite issued"
     );
+    let summary = if name.is_empty() {
+        "Created invite".to_owned()
+    } else {
+        format!("Created invite for {name}")
+    };
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(EventType::InviteCreated, summary)
+            .actor(Some(user.id), &user.username)
+            .invite(&invite.code, &name),
+    )
+    .await;
     Ok(HttpResponse::Created().json(invite))
 }
 
@@ -474,12 +609,28 @@ async fn list_invites(state: Data<AppState>, user: AuthUser) -> Result<HttpRespo
 async fn rename_invite(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     code: Path<String>,
     body: Json<InviteNameUpdate>,
 ) -> Result<HttpResponse, ApiError> {
     let name = body.into_inner().name.trim().to_owned();
     validate_invite_name(&name).map_err(|e| ApiError::BadRequest(e.to_owned()))?;
     db::rename_invitation(&state.pool, user.id, code.trim(), &name).await?;
+    events::log(
+        &state.pool,
+        &client,
+        Event::new(
+            EventType::InviteRenamed,
+            format!(
+                "Renamed invite {} to {}",
+                code.trim(),
+                shared::edit_value_display(&name)
+            ),
+        )
+        .actor(Some(user.id), &user.username)
+        .invite(code.trim(), &name),
+    )
+    .await;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -490,23 +641,41 @@ async fn rename_invite(
 async fn delete_invite(
     state: Data<AppState>,
     user: AuthUser,
+    client: ClientInfo,
     path: Path<String>,
 ) -> Result<HttpResponse, ApiError> {
     let code = path.into_inner();
-    if let db::InvitationRemoval::Deleted { name } =
-        db::revoke_invitation(&state.pool, user.id, &code).await?
-    {
-        db::record_activity(
-            &state.pool,
-            user.id,
-            "invite_deleted",
-            "",
-            &name,
-            "",
-            Some(user.id),
-        )
-        .await?;
-    }
+    let event = match db::revoke_invitation(&state.pool, user.id, &code).await? {
+        db::InvitationRemoval::Deleted { name } => {
+            db::record_activity(
+                &state.pool,
+                user.id,
+                "invite_deleted",
+                "",
+                &name,
+                "",
+                Some(user.id),
+            )
+            .await?;
+            Event::new(
+                EventType::InviteDeleted,
+                format!(
+                    "Removed expired invite for {}",
+                    shared::edit_value_display(&name)
+                ),
+            )
+            .invite(&code, name)
+        }
+        db::InvitationRemoval::Revoked => {
+            Event::new(EventType::InviteRevoked, format!("Revoked invite {code}")).invite(&code, "")
+        }
+    };
+    events::log(
+        &state.pool,
+        &client,
+        event.actor(Some(user.id), &user.username),
+    )
+    .await;
     Ok(HttpResponse::NoContent().finish())
 }
 
