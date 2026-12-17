@@ -50,6 +50,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|&u| u.to_owned())
                 .collect()
         });
+    // `OVERPASS_ENABLED=false` switches the Overpass POI layer off entirely.
+    let overpass_enabled =
+        backend::overpass::parse_enabled_flag(std::env::var("OVERPASS_ENABLED").ok().as_deref());
     let tile_url = std::env::var("TILE_URL").unwrap_or_else(|_| DEFAULT_TILE_URL.to_owned());
     let tile_cache_dir =
         std::env::var("TILE_CACHE_DIR").unwrap_or_else(|_| "./tile-cache".to_owned());
@@ -64,6 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let google = backend::google_auth::GoogleConfig::from_env();
     tracing::info!(
         google_sign_in = google.is_some(),
+        overpass_enabled,
         tile_cache_dir,
         tile_cache_max_mb,
         "startup config"
@@ -82,6 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         http: http_client(),
         nominatim_url,
         overpass_urls,
+        overpass_enabled,
         tile_url,
         tile_cache,
         google,

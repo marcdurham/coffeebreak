@@ -1045,6 +1045,14 @@ pub fn radius_bbox(origin: (f64, f64), radius_mi: f64) -> BBox {
     }
 }
 
+/// Optional features the server runs with, from `GET /api/features`, so the
+/// frontend can hide controls for features that are switched off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Features {
+    /// Whether the Overpass POI layer is on (`OVERPASS_ENABLED`).
+    pub overpass_enabled: bool,
+}
+
 /// Query parameters for `GET /api/overpass/places`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverpassQuery {

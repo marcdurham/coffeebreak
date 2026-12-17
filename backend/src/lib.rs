@@ -25,6 +25,10 @@ pub struct AppState {
     /// Overpass API endpoints, tried in order until one answers (see
     /// `overpass::fetch_bbox`).
     pub overpass_urls: Vec<String>,
+    /// `false` (`OVERPASS_ENABLED=false`) turns the Overpass POI layer off:
+    /// no live queries, no cache fills, empty layer results, and no
+    /// `overpass` health check.
+    pub overpass_enabled: bool,
     pub tile_url: String,
     pub tile_cache: tile_cache::TileCache,
     /// `None` disables "Sign in with Google" (`GOOGLE_CLIENT_ID` etc. not set).

@@ -51,7 +51,9 @@ Config via env (defaults in parentheses): `DATABASE_URL` (set in
 `.cargo/config.toml`), `BIND_ADDR` (`127.0.0.1:8081`), `NOMINATIM_URL`
 (`https://nominatim.openstreetmap.org`), `OVERPASS_URL` (a comma-separated
 list tried in order; defaults to overpass.kumi.systems, overpass-api.de,
-then overpass.private.coffee). "Sign in with Google" is optional
+then overpass.private.coffee), `OVERPASS_ENABLED` (`true`; set `false` to
+turn the Overpass POI layer off — no queries, no layer, no health check).
+"Sign in with Google" is optional
 and off unless `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and
 `GOOGLE_REDIRECT_URI` are all set — see DEPLOY.md for how to get them.
 Shipping logs to [OpenObserve](https://openobserve.ai/) is likewise optional

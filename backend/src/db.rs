@@ -882,7 +882,7 @@ pub async fn list_user_activity(
         ));
     }
 
-    combined.sort_by(|a, b| b.0.cmp(&a.0));
+    combined.sort_by_key(|a| std::cmp::Reverse(a.0));
     combined.truncate(limit.max(0) as usize);
     Ok(combined.into_iter().map(|(_, e)| e).collect())
 }
