@@ -38,6 +38,9 @@ pub struct MapViewProps {
     /// `show_unvisited` is on.
     pub overpass_places: Vec<OverpassPoi>,
     pub show_unvisited: bool,
+    /// Whether the server runs the Overpass layer at all; without it the
+    /// Discover button, its tip and its "Discovery is off" note are hidden.
+    pub overpass_enabled: bool,
     /// Index into [`shared::MARKER_DENSITY_LEVELS`] controlling how closely
     /// packed Overpass POI pins may get (one pin per grid cell).
     pub marker_density: u8,
@@ -530,7 +533,7 @@ pub fn map_view(props: &MapViewProps) -> Html {
                         }
                     </button>
                 </div>
-                if searching && !props.show_unvisited {
+                if props.overpass_enabled && searching && !props.show_unvisited {
                     <div class="search-warn">
                         <span class="mi">{"info"}</span>
                         {"Discovery is off — only our places are searched"}
@@ -546,9 +549,11 @@ pub fn map_view(props: &MapViewProps) -> Html {
                 }
             </div>
 
-            { ui::discover_button(props.show_unvisited, has_card, &props.on_toggle_unvisited) }
+            if props.overpass_enabled {
+                { ui::discover_button(props.show_unvisited, has_card, &props.on_toggle_unvisited) }
+            }
 
-            if *show_tip {
+            if props.overpass_enabled && *show_tip {
                 { discover_tip(has_card, &dismiss_tip) }
             }
 

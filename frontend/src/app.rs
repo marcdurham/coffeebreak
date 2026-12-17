@@ -176,6 +176,10 @@ pub fn app() -> Html {
     // the live Leaflet viewport reported by the map, and whichever one the
     // user has tapped open for the lightweight preview.
     let overpass_places = use_state(Vec::<OverpassPoi>::new);
+    // Whether the server runs the Overpass layer at all (`OVERPASS_ENABLED`).
+    // Off until `/api/features` says otherwise, so the Discover button never
+    // shows on a server where it does nothing.
+    let overpass_enabled = use_state(|| false);
     let map_bounds = use_state(|| None::<BBox>);
     let open_poi = use_state(|| None::<OverpassPoi>);
     let saved_ids = use_state(HashSet::<Uuid>::new);
@@ -392,15 +396,31 @@ pub fn app() -> Html {
         _ => None,
     };
 
-    // Load Overpass POIs whenever the effective viewport or the "Show
-    // unvisited places" toggle changes; cleared immediately (no fetch) when
-    // the toggle is off or there's no viewport to query yet.
+    {
+        let overpass_enabled = overpass_enabled.clone();
+        use_effect_with((), move |()| {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(features) = api::fetch_features().await {
+                    overpass_enabled.set(features.overpass_enabled);
+                }
+            });
+        });
+    }
+
+    // Load Overpass POIs whenever the effective viewport, the "Show
+    // unvisited places" toggle, or the server's layer switch changes; cleared
+    // immediately (no fetch) when the toggle is off, the layer is disabled,
+    // or there's no viewport to query yet.
     {
         let overpass_places = overpass_places.clone();
         use_effect_with(
-            (effective_overpass_bbox, filters.show_unvisited),
-            move |(bbox, show_unvisited)| {
-                let Some(bbox) = (*show_unvisited).then_some(*bbox).flatten() else {
+            (
+                effective_overpass_bbox,
+                filters.show_unvisited,
+                *overpass_enabled,
+            ),
+            move |(bbox, show_unvisited, enabled)| {
+                let Some(bbox) = (*show_unvisited && *enabled).then_some(*bbox).flatten() else {
                     overpass_places.set(Vec::new());
                     return;
                 };
@@ -866,6 +886,7 @@ pub fn app() -> Html {
                             active_amenities={active_amenities(&filters)}
                             overpass_places={(*overpass_places).clone()}
                             show_unvisited={filters.show_unvisited}
+                            overpass_enabled={*overpass_enabled}
                             on_open={open_detail.clone()}
                             on_open_poi={on_open_poi.clone()}
                             on_open_filters={open_filters.clone()}
@@ -959,6 +980,7 @@ pub fn app() -> Html {
                             active_amenities={active_amenities(&filters)}
                             overpass_places={(*overpass_places).clone()}
                             show_unvisited={filters.show_unvisited}
+                            overpass_enabled={*overpass_enabled}
                             marker_density={*marker_density}
                             bounds={*map_bounds}
                             on_select={on_select}

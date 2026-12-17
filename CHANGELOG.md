@@ -7,6 +7,7 @@ short description.
 ## 2026-12-16
 
 - 21:00 — `OVERPASS_ENABLED=false` turns the Overpass POI layer off (default: on). With it off, `/api/overpass/places` answers an empty list without querying Overpass or filling its cache, `/api/health` skips the `overpass` check so an Overpass outage can't fail it, and the new public `GET /api/features` reports `{"overpass_enabled": …}` so the frontend can hide the Discover button (next commit). Also fixes a clippy `sort_by` lint in the activity log query.
+- 21:03 — The map and list screens read `GET /api/features` on load and hide the Discover button, its first-use tip and the "Discovery is off" search note when the Overpass layer is disabled (until the answer arrives, the button stays hidden).
 
 ## 2026-12-03
 
