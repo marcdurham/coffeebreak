@@ -175,6 +175,18 @@ pub fn parse_endpoint_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Reads the `OVERPASS_ENABLED` value (`None` when unset): the Overpass POI
+/// layer is on unless the value is one of the usual "off" spellings
+/// (`false`, `0`, `no`, `off`, any case). Anything else, including unset,
+/// leaves it on.
+pub fn parse_enabled_flag(value: Option<&str>) -> bool {
+    let off = matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("false" | "0" | "no" | "off")
+    );
+    !off
+}
+
 /// Fetches every POI one Overpass endpoint reports within `bbox`, giving up
 /// after `timeout`.
 pub async fn fetch_bbox_from(
@@ -403,5 +415,19 @@ mod tests {
         ];
         assert!(fetch_bbox(&http, &urls, &seattle_bbox()).await.is_err());
         assert!(fetch_bbox(&http, &[], &seattle_bbox()).await.is_err());
+    }
+
+    #[test]
+    fn enabled_flag_is_on_unless_explicitly_turned_off() {
+        assert!(parse_enabled_flag(None));
+        assert!(parse_enabled_flag(Some("")));
+        assert!(parse_enabled_flag(Some("true")));
+        assert!(parse_enabled_flag(Some("1")));
+        assert!(parse_enabled_flag(Some("yes")));
+        assert!(!parse_enabled_flag(Some("false")));
+        assert!(!parse_enabled_flag(Some("FALSE")));
+        assert!(!parse_enabled_flag(Some(" off ")));
+        assert!(!parse_enabled_flag(Some("0")));
+        assert!(!parse_enabled_flag(Some("no")));
     }
 }

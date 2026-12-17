@@ -48,6 +48,20 @@ async fn app_with_tile_dir(
     Response = ServiceResponse<impl MessageBody>,
     Error = actix_web::Error,
 > {
+    app_with_options(pool, tile_dir, true).await
+}
+
+/// Like [`app_with_tile_dir`], with the Overpass POI layer switched on or off
+/// (`OVERPASS_ENABLED`).
+async fn app_with_options(
+    pool: PgPool,
+    tile_dir: std::path::PathBuf,
+    overpass_enabled: bool,
+) -> impl Service<
+    actix_http::Request,
+    Response = ServiceResponse<impl MessageBody>,
+    Error = actix_web::Error,
+> {
     let state = Data::new(AppState {
         pool,
         http: http_client(),
@@ -55,6 +69,7 @@ async fn app_with_tile_dir(
         nominatim_url: "http://127.0.0.1:1".to_owned(),
         // Unroutable address: tests must not depend on the live Overpass API.
         overpass_urls: vec!["http://127.0.0.1:1".to_owned()],
+        overpass_enabled,
         // Unroutable address: tests must not depend on the live tile server.
         tile_url: "http://127.0.0.1:1".to_owned(),
         tile_cache: backend::tile_cache::TileCache::open(tile_dir, 64 * 1024 * 1024).unwrap(),
@@ -79,6 +94,7 @@ async fn app_with_google(
         http: http_client(),
         nominatim_url: "http://127.0.0.1:1".to_owned(),
         overpass_urls: vec!["http://127.0.0.1:1".to_owned()],
+        overpass_enabled: true,
         tile_url: "http://127.0.0.1:1".to_owned(),
         tile_cache: backend::tile_cache::TileCache::open(test_tile_dir(), 64 * 1024 * 1024)
             .unwrap(),
@@ -3417,6 +3433,59 @@ async fn health_rejects_a_cached_tile_that_is_not_a_png(pool: PgPool) {
     let req = TestRequest::get().uri("/api/health").to_request();
     let body: serde_json::Value = read_body_json(call_service(&app, req).await).await;
     assert!(!health_checks(&body)["map_tiles"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn features_report_overpass_on_by_default(pool: PgPool) {
+    let app = app(pool).await;
+    let res = call_service(&app, TestRequest::get().uri("/api/features").to_request()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = read_body_json(res).await;
+    assert_eq!(body["overpass_enabled"], true);
+}
+
+/// With `OVERPASS_ENABLED=false` the layer serves nothing even when a fresh
+/// cached POI sits in the viewport, and the health report leaves out the
+/// `overpass` check. The layer-on app is the control: it does serve the POI.
+#[sqlx::test(migrations = "./migrations")]
+async fn overpass_disabled_hides_layer_and_skips_its_health_check(pool: PgPool) {
+    let bbox = test_bbox();
+    let tiles = seed_fresh_tiles(&pool, &bbox).await;
+    seed_overpass_poi(
+        &pool,
+        "node/1",
+        &tiles[0],
+        "Camber Coffee",
+        PlaceType::Shop,
+        47.61,
+        -122.33,
+    )
+    .await;
+    let layer_uri = format!("/api/overpass/places?{}", bbox_query_string(&bbox));
+
+    let on = app_with_options(pool.clone(), test_tile_dir(), true).await;
+    let pois: Vec<OverpassPoi> =
+        read_body_json(call_service(&on, TestRequest::get().uri(&layer_uri).to_request()).await)
+            .await;
+    assert_eq!(pois.len(), 1);
+
+    let off = app_with_options(pool, test_tile_dir(), false).await;
+    let features: serde_json::Value = read_body_json(
+        call_service(&off, TestRequest::get().uri("/api/features").to_request()).await,
+    )
+    .await;
+    assert_eq!(features["overpass_enabled"], false);
+
+    let res = call_service(&off, TestRequest::get().uri(&layer_uri).to_request()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let pois: Vec<OverpassPoi> = read_body_json(res).await;
+    assert!(pois.is_empty());
+
+    let res = call_service(&off, TestRequest::get().uri("/api/health").to_request()).await;
+    let body: serde_json::Value = read_body_json(res).await;
+    let checks = health_checks(&body);
+    assert!(!checks.contains_key("overpass"));
+    assert!(checks.contains_key("nominatim"));
 }
 
 // ---- Admin event log ----

@@ -4,6 +4,11 @@ All notable changes to this project are logged here as they happen.
 Newest entries at the top. Format: `YYYY-MM-DD HH:MM` (local time) —
 short description.
 
+## 2026-12-16
+
+- 21:00 — `OVERPASS_ENABLED=false` turns the Overpass POI layer off (default: on). With it off, `/api/overpass/places` answers an empty list without querying Overpass or filling its cache, `/api/health` skips the `overpass` check so an Overpass outage can't fail it, and the new public `GET /api/features` reports `{"overpass_enabled": …}` so the frontend can hide the Discover button (next commit). Also fixes a clippy `sort_by` lint in the activity log query.
+- 21:03 — The map and list screens read `GET /api/features` on load and hide the Discover button, its first-use tip and the "Discovery is off" search note when the Overpass layer is disabled (until the answer arrives, the button stays hidden).
+
 ## 2026-12-03
 
 - 13:38 — Admin **Activity log** (`/admin/log`, linked from the Admin menu as "Activity log" and "Sign-in log"): one page listing everything people do, newest first, with category chips (Sign-ins, Accounts, Places, Ratings, Saved, Invites, Admin), text search over people/places/IPs, "Load older events" paging, and tap-to-expand rows showing exact time, IP and device. Backed by a new self-contained `event_log` table (no foreign keys, names copied in, so entries survive deletions and can move to their own database) and `GET /api/admin/events`. The migration back-fills it from existing history (accounts, logins, failed logins, profile changes, places, edits, deletions, ratings, invites). Newly logged events that weren't recorded anywhere before: failed sign-ins for unknown usernames, sign-outs, registrations, Google sign-in/registration/link and failures, place deletes, OpenStreetMap promotions, saves/unsaves, invite create/rename/revoke, wrong-current-password attempts, and admin export/import/user deletion (a deleted account's history previously vanished with it).

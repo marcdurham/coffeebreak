@@ -14,6 +14,9 @@ pub struct ListViewProps {
     /// `show_unvisited` is on.
     pub overpass_places: Vec<OverpassPoi>,
     pub show_unvisited: bool,
+    /// Whether the server runs the Overpass layer at all; without it the
+    /// Discover button is hidden.
+    pub overpass_enabled: bool,
     pub on_open: Callback<uuid::Uuid>,
     /// Fired when a tapped card or search result is an unpromoted Overpass
     /// POI, so the app can open the lightweight preview.
@@ -125,7 +128,9 @@ pub fn list_view(props: &ListViewProps) -> Html {
 
     html! {
         <div class="screen sb-scroll">
-            { ui::discover_button(props.show_unvisited, false, &props.on_toggle_unvisited) }
+            if props.overpass_enabled {
+                { ui::discover_button(props.show_unvisited, false, &props.on_toggle_unvisited) }
+            }
 
             <div class="list-head">
                 <div>

@@ -38,7 +38,8 @@ pub fn configure(cfg: &mut ServiceConfig) {
         .service(geocode_query)
         .service(maps_link_query)
         .service(list_overpass_places)
-        .service(promote_overpass_poi);
+        .service(promote_overpass_poi)
+        .service(features);
 }
 
 #[derive(Debug, Deserialize)]
@@ -452,9 +453,23 @@ async fn list_overpass_places(
     if !bbox.is_valid() {
         return Err(ApiError::BadRequest("invalid bounding box".to_owned()));
     }
+    // With the layer switched off (`OVERPASS_ENABLED=false`) there's nothing
+    // to show: answer empty without touching Overpass or its cache.
+    if !state.overpass_enabled {
+        return Ok(HttpResponse::Ok().json(Vec::<shared::OverpassPoi>::new()));
+    }
     overpass::ensure_bbox_cached(&state.pool, &state.http, &state.overpass_urls, &bbox).await?;
     let pois = db::list_overpass_pois(&state.pool, &bbox, q.q.as_deref()).await?;
     Ok(HttpResponse::Ok().json(pois))
+}
+
+/// Which optional features this server runs with, so the frontend can hide
+/// their controls. Public, like every other read.
+#[get("/api/features")]
+async fn features(state: Data<AppState>) -> HttpResponse {
+    HttpResponse::Ok().json(shared::Features {
+        overpass_enabled: state.overpass_enabled,
+    })
 }
 
 /// Promotes an Overpass POI into a normal app place — the first time a user

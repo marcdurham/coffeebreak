@@ -83,6 +83,18 @@ pub async fn fetch_overpass_pois(q: &OverpassQuery) -> ApiResult<Vec<OverpassPoi
         .map_err(err)
 }
 
+/// Which optional features the server runs with (`GET /api/features`), so
+/// their controls can be hidden when they're switched off.
+pub async fn fetch_features() -> ApiResult<shared::Features> {
+    Request::get("/api/features")
+        .send()
+        .await
+        .map_err(err)?
+        .json()
+        .await
+        .map_err(err)
+}
+
 /// Promotes an Overpass POI into a normal app place — the first time a user
 /// saves, rates, or edits one. Idempotent on the backend.
 pub async fn promote_overpass_poi(poi_id: &str, device_id: &str) -> ApiResult<PlaceDetail> {

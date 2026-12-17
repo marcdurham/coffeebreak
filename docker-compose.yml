@@ -49,6 +49,9 @@ services:
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      # The Overpass POI layer ("Discover"). Set to false to turn it off: no
+      # Overpass queries, no empty-layer results shown, no health check.
+      OVERPASS_ENABLED: ${OVERPASS_ENABLED:-true}
       # Disk LRU cache of proxied OSM map tiles (see backend/src/tile_cache.rs).
       TILE_CACHE_DIR: /var/cache/service-break/tiles
       TILE_CACHE_MAX_MB: ${TILE_CACHE_MAX_MB:-512}

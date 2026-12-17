@@ -11,7 +11,8 @@
 //! - `map_tiles`: loads the z0 world tile through the tile proxy (cache
 //!   first, OSM on a miss) and checks it is a PNG.
 //! - `overpass`: a tiny live query parses on at least one configured
-//!   Overpass endpoint (each endpoint's result is listed).
+//!   Overpass endpoint (each endpoint's result is listed). Skipped entirely
+//!   when `OVERPASS_ENABLED=false`.
 //! - `nominatim`: a live geocode returns a hit.
 
 use std::future::Future;
@@ -181,22 +182,26 @@ async fn check_nominatim(state: &AppState) -> Result<String, String> {
 #[get("/api/health")]
 async fn health(state: Data<AppState>) -> HttpResponse {
     let state = state.get_ref();
+    // Not run at all with `OVERPASS_ENABLED=false`, so an Overpass outage
+    // can't fail the report.
+    let overpass_check = async {
+        if state.overpass_enabled {
+            Some(run_check("overpass", check_overpass(state)).await)
+        } else {
+            None
+        }
+    };
     let (database, places, overpass_cache, map_tiles, overpass, nominatim) = tokio::join!(
         run_check("database", check_database(state)),
         run_check("places", check_places(state)),
         run_check("overpass_cache", check_overpass_cache(state)),
         run_check("map_tiles", check_map_tiles(state)),
-        run_check("overpass", check_overpass(state)),
+        overpass_check,
         run_check("nominatim", check_nominatim(state)),
     );
-    let checks = vec![
-        database,
-        places,
-        overpass_cache,
-        map_tiles,
-        overpass,
-        nominatim,
-    ];
+    let mut checks = vec![database, places, overpass_cache, map_tiles];
+    checks.extend(overpass);
+    checks.push(nominatim);
     let healthy = checks.iter().all(|c| c.ok);
     let report = HealthReport {
         status: if healthy { "ok" } else { "unhealthy" },
